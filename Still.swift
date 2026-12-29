@@ -1071,7 +1071,6 @@ final class StillDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.delegate = self
         panel.title = "Still"
         panel.isFloatingPanel = true
-        panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -1109,6 +1108,8 @@ final class StillDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func layout(animate: Bool) {
         guard let screen = screen.flatMap({ NSScreen.screens.contains($0) ? $0 : nil }) ?? NSScreen.main else { return }
         let bounds = screen.visibleFrame
+        // The wide window behaves like a normal app window, so other apps can cover it.
+        panel.level = edge.wide ? .normal : .floating
         let width: CGFloat = edge.wide ? min(920, bounds.width) : edge.expanded ? min(460, bounds.width) : 56
         let height: CGFloat = edge.wide ? min(650, bounds.height - 24) : edge.expanded ? min(625, bounds.height - 24) : 166
         let frame = NSRect(x: screen.frame.maxX - width, y: bounds.midY - height / 2, width: width, height: height)
