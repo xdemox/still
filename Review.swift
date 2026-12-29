@@ -11,6 +11,35 @@ struct ReviewItem: Codable, Identifiable {
     let line: Line
     var status: Status = .suggested
     var due: Date?
+    var wording: String?
+
+    var text: String { wording ?? Self.clean(line.text) }
+
+    // Removes hesitations and stutters for display. The transcript line stays exact.
+    // "um" is a real word in German and Portuguese, so it goes only when a comma follows.
+    static func clean(_ text: String) -> String {
+        var result = text
+        for (pattern, replacement) in [
+            (#",?\s*\b(uh+|uhm|umm+|erm|um(?=,))\b(,(?=\s))?"#, ""),
+            (#"\b(i|we|you|he|she|it|they|the|a|an|to|and|of|in|so|but|if|my|our|for|on|with|was|are)(\s+\1\b)+"#, "$1"),
+        ] {
+            result = result.replacingOccurrences(of: pattern, with: replacement, options: [.regularExpression, .caseInsensitive])
+        }
+        result = result.trimmingCharacters(in: .whitespaces)
+        guard result != text, let first = result.first else { return text }
+        return first.uppercased() + result.dropFirst()
+    }
+
+    // The microphone can pick up Mac audio, so one sentence can appear in both tracks.
+    func echoes(_ other: ReviewItem) -> Bool {
+        guard kind == other.kind, abs(line.time - other.line.time) < 10 else { return false }
+        let mine = Self.wordSet(text), theirs = Self.wordSet(other.text)
+        return Double(mine.intersection(theirs).count) >= 0.7 * Double(max(mine.count, theirs.count, 1))
+    }
+
+    private static func wordSet(_ text: String) -> Set<String> {
+        Set(text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+    }
 
     enum Status: String, Codable { case suggested, kept, done, dismissed }
 
@@ -35,7 +64,10 @@ extension Meeting {
     var reviewItems: [ReviewItem] {
         var saved = review ?? []
         let ids = Set(saved.map(\.id))
-        saved += ReviewItem.suggestions(in: transcript ?? []).filter { !ids.contains($0.id) }
+        let suggestions = briefing?.items ?? ReviewItem.suggestions(in: transcript ?? [])
+        for item in suggestions where !ids.contains(item.id) && !saved.contains(where: { item.echoes($0) }) {
+            saved.append(item)
+        }
         return saved.sorted { $0.line.time < $1.line.time }
     }
 }

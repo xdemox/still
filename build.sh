@@ -49,7 +49,8 @@ if [[ ${STILL_TEST_BUILD:-0} == 1 ]]; then
 fi
 xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$build_dir/cache" \
     "${build_flags[@]}" "$source_dir/Still.swift" "$source_dir/Library.swift" "$source_dir/Recording.swift" \
-    "$source_dir/Transcription.swift" "$source_dir/Review.swift" "$source_dir/Agenda.swift" -o "$contents/MacOS/Still"
+    "$source_dir/Transcription.swift" "$source_dir/Review.swift" "$source_dir/Agenda.swift" \
+    "$source_dir/MeetingBriefing.swift" -o "$contents/MacOS/Still"
 cp "$helper" "$contents/MacOS/parakeet-helper"
 ditto "$model" "$resources/Parakeet"
 cp "$source_dir/ThirdParty/"*-LICENSE.txt "$resources/"

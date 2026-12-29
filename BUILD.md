@@ -34,7 +34,9 @@ STILL_TEST_BUILD=1 ./build.sh dependencies "$PWD/Still-test.app"
 "$PWD/Still-test.app/Contents/MacOS/Still" --smoke-test
 ```
 
-Tests use a separate app identifier. They check local transcription, live preview, timestamps, microphone mute, playback starting, transcript review, and sandbox network restrictions. The playback check does not confirm that audio is audible.
+Tests use a separate app identifier. They check local transcription, live preview, timestamps, microphone mute, playback starting, transcript review, summary storage and export, and the sandbox network restrictions. The playback check does not confirm that audio is audible.
+
+To test generation, turn on Apple Intelligence in System Settings. Open a transcribed meeting and choose **Generate summary and actions** in Notes. Open a suggested item’s passage, then keep the item and check that it appears in the export. Try a long meeting to check that the summary covers topics from the start and end.
 
 The helper loads models for each transcription job. This keeps model memory separate from the recording app, but adds loading time to each live preview update.
 

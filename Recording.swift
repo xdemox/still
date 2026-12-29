@@ -11,7 +11,7 @@ struct Track: Codable, Identifiable {
     let duration: Double
 }
 
-struct Line: Codable, Identifiable {
+struct Line: Codable, Equatable, Identifiable {
     var id: String { "\(source)-\(time)-\(text)" }
     let time: Double
     let source: String
@@ -27,6 +27,7 @@ struct Meeting: Codable, Identifiable {
     var transcript: [Line]? = nil
     var notes = ""
     var review: [ReviewItem]? = nil
+    var briefing: MeetingBriefing? = nil
     var speakerNames: [String: String]? = nil
     var audioRemoved: Bool? = nil
 

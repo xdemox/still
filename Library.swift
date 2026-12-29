@@ -15,11 +15,11 @@ final class Library: ObservableObject {
     enum State: Equatable { case idle, starting, recording, stopping }
     @Published var page: Page = .record
     @Published private(set) var state: State = .idle
-    @Published var mic = true
+    @Published var mic = UserDefaults.standard.object(forKey: "RecordMicrophone") as? Bool ?? true { didSet { UserDefaults.standard.set(mic, forKey: "RecordMicrophone") } }
     @Published private(set) var micMuted = false
-    @Published var mac = true
-    @Published var language = "auto"
-    @Published var liveEnabled = true
+    @Published var mac = UserDefaults.standard.object(forKey: "RecordMacAudio") as? Bool ?? true { didSet { UserDefaults.standard.set(mac, forKey: "RecordMacAudio") } }
+    @Published var language = UserDefaults.standard.object(forKey: "ScriptHint") as? String ?? "auto" { didSet { UserDefaults.standard.set(language, forKey: "ScriptHint") } }
+    @Published var liveEnabled = UserDefaults.standard.object(forKey: "LivePreview") as? Bool ?? true { didSet { UserDefaults.standard.set(liveEnabled, forKey: "LivePreview") } }
     @Published private(set) var liveLines: [Line] = []
     @Published private(set) var liveIssue = false
     private var preview: LiveTranscription?
@@ -28,7 +28,11 @@ final class Library: ObservableObject {
     @Published private(set) var meetings: [Meeting] = []
     @Published private(set) var active: Meeting?
     @Published private(set) var transcribing: Set<UUID> = []
+    @Published private(set) var briefingMeeting: UUID?
+    private var briefingTask: Task<Void, Never>?
     @Published private(set) var playback: UUID?
+    // Where a paused meeting continues.
+    @Published private(set) var resumePoint: (meeting: UUID, time: Double)?
     private var players: [AVAudioPlayer] = []
     private var playerStart: Double = 0
     private var playerPosition: Double = 0
@@ -206,10 +210,53 @@ final class Library: ObservableObject {
             let backup = backups.appendingPathComponent("\(UUID().uuidString).json")
             try JSONEncoder().encode(updated).write(to: backup, options: .atomic)
         }
+        if updated.transcript != lines { updated.briefing = nil }
         updated.transcript = lines
         try save(updated)
         pendingEdits.removeValue(forKey: id)?.cancel()
         meetings[index] = updated
+    }
+
+    func generateBriefing(_ meeting: Meeting) {
+        guard briefingTask == nil, !transcribing.contains(meeting.id),
+              let meeting = meetings.first(where: { $0.id == meeting.id }),
+              meeting.transcript?.isEmpty == false else { return }
+        if let message = MeetingBriefing.unavailableMessage { notice = message; return }
+
+        notice = nil
+        briefingMeeting = meeting.id
+        briefingTask = Task {
+            defer {
+                briefingTask = nil
+                briefingMeeting = nil
+            }
+            do {
+                let briefing = try await MeetingBriefing.generate(for: meeting)
+                try Task.checkCancellation()
+                try saveBriefing(briefing, for: meeting)
+            } catch let error as StillError {
+                if !Task.isCancelled { notice = error.localizedDescription }
+            } catch {
+                if !Task.isCancelled {
+                    notice = MeetingBriefing.unavailableMessage ?? "Apple Intelligence could not finish the summary. Try again."
+                }
+            }
+        }
+    }
+
+    func cancelBriefing() { briefingTask?.cancel() }
+
+    private func saveBriefing(_ briefing: MeetingBriefing, for snapshot: Meeting) throws {
+        guard let index = meetings.firstIndex(where: { $0.id == snapshot.id }) else { return }
+        var meeting = meetings[index]
+        guard meeting.transcript == snapshot.transcript, meeting.speakerNames == snapshot.speakerNames else {
+            throw StillError("The transcript changed. Generate the summary again.")
+        }
+        meeting.briefing = briefing
+        do { try save(meeting) }
+        catch { throw StillError("Still could not save the summary. \(error.localizedDescription)") }
+        pendingEdits.removeValue(forKey: meeting.id)?.cancel()
+        meetings[index] = meeting
     }
 
     func edit(_ id: UUID, flush: Bool = false, _ update: (inout Meeting) -> Void) {
@@ -264,6 +311,7 @@ final class Library: ObservableObject {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         edit(meeting.id, flush: true) { meeting in
             var names = meeting.speakerNames ?? [:]
+            if (names[line.id] ?? "") != name { meeting.briefing = nil }
             names[line.id] = name.isEmpty ? nil : name
             meeting.speakerNames = names
         }
@@ -274,6 +322,7 @@ final class Library: ObservableObject {
         guard !text.isEmpty, text != line.text else { return }
         let replacement = Line(time: line.time, source: line.source, text: text)
         edit(meeting.id, flush: true) { meeting in
+            meeting.briefing = nil
             meeting.transcript = meeting.transcript?.map { $0.id == line.id ? replacement : $0 }
             if let name = meeting.speakerNames?.removeValue(forKey: line.id) {
                 meeting.speakerNames?[replacement.id] = name
@@ -312,6 +361,7 @@ final class Library: ObservableObject {
         if playback == meeting.id { stopPlayback() }
         do {
             try FileManager.default.removeItem(at: folder(meeting.id))
+            if briefingMeeting == meeting.id { cancelBriefing() }
             pendingEdits.removeValue(forKey: meeting.id)?.cancel()
             meetings.removeAll { $0.id == meeting.id }
             if selected == meeting.id { selected = nil }
@@ -344,12 +394,31 @@ final class Library: ObservableObject {
         } catch { stopPlayback(); notice = error.localizedDescription }
     }
 
+    func position(in meeting: Meeting) -> Double {
+        if playback == meeting.id { return min(meeting.duration, playbackPosition) }
+        return resumePoint?.meeting == meeting.id ? resumePoint?.time ?? 0 : 0
+    }
+
+    func pause(_ meeting: Meeting) {
+        guard playback == meeting.id else { return }
+        let time = position(in: meeting)
+        stopPlayback()
+        resumePoint = (meeting.id, time)
+    }
+
+    func seek(_ meeting: Meeting, to time: Double) {
+        let time = max(0, min(time, meeting.duration - 0.5))
+        if playback == meeting.id { play(meeting, from: time) }
+        else { resumePoint = (meeting.id, time) }
+    }
+
     func stopPlayback() {
         playbackTimer?.invalidate()
         playbackTimer = nil
         for player in players { player.stop() }
         players = []
         playback = nil
+        resumePoint = nil
     }
 
     func importAudio() {
@@ -420,7 +489,7 @@ final class Library: ObservableObject {
             edit(meeting.id, flush: true) { item in item.transcript = lines; item.notes = "Test note" }
             let saved = try JSONDecoder().decode(Meeting.self, from: Data(contentsOf: dir.appendingPathComponent("Meeting.json")))
             guard saved.transcript?.count == lines.count, saved.notes == "Test note", saved.duration > 8,
-                  saved.review == nil, saved.speakerNames == nil else {
+                  saved.review == nil, saved.speakerNames == nil, saved.briefing == nil else {
                 throw StillError("The library did not save or load the legacy recording format.")
             }
             let decision = Line(time: 2, source: "Microphone", text: "We agreed to ship on Friday.")
@@ -431,13 +500,37 @@ final class Library: ObservableObject {
             }
             let item = updated.reviewItems[1]
             let due = Date.now.addingTimeInterval(3600)
-            review(item, in: updated, status: .kept, due: due, changeDue: true)
             nameSpeaker("Sam", line: action, in: updated)
+            guard let named = current else { throw StillError("The meeting was not selected.") }
+            let draft = MeetingBriefing.Draft(summary: "The team plans to ship Friday.", decisions: [], actions: [
+                .init(passage: 2, text: "Sam will follow up with the team."),
+                .init(passage: 2, text: "Duplicate"),
+                .init(passage: 99, text: "Invalid passage")
+            ])
+            let items = MeetingBriefing.reviewItems(from: draft, passages: MeetingBriefing.batches(for: named).flatMap { $0 })
+            guard items.count == 1, items.first?.id == item.id, items.first?.text == draft.actions[0].text else {
+                throw StillError("The summary used an incorrect or duplicate source passage.")
+            }
+            try saveBriefing(MeetingBriefing(summary: draft.summary, items: items), for: named)
+            review(items[0], in: named, status: .kept, due: due, changeDue: true)
             let reviewed = try JSONDecoder().decode(Meeting.self, from: Data(contentsOf: dir.appendingPathComponent("Meeting.json")))
             guard followUps.contains(where: { $0.meeting.id == meeting.id && $0.item.due == due }),
-                  reviewed.speaker(for: action) == "Sam", reviewed.reviewItems.count == 2 else {
+                  reviewed.speaker(for: action) == "Sam", reviewed.reviewItems.count == 1,
+                  reviewed.reviewItems.first?.status == .kept, reviewed.briefing?.summary == draft.summary else {
                 throw StillError("The review did not save the follow-up and speaker name.")
             }
+
+            let spoken = "Uh so we we will need that and we will need a way to see uh without RDPing"
+            guard ReviewItem.clean(spoken) == "So we will need that and we will need a way to see without RDPing",
+                  ReviewItem.clean("Um, we'll check, uh, the the logs.") == "We'll check the logs.",
+                  ReviewItem.clean("Wir treffen uns, um zu reden.") == "Wir treffen uns, um zu reden." else {
+                throw StillError("Suggestion cleanup changed the wrong words.")
+            }
+            var echoed = Meeting(id: UUID(), title: "Echo", date: .now)
+            echoed.transcript = [Line(time: 60, source: "Microphone", text: spoken + ". I will check."),
+                                 Line(time: 61, source: "Mac audio", text: "So we will need that and we will need a way to see without RDPing. I will check."),
+                                 Line(time: 300, source: "Mac audio", text: "I will check the logs.")]
+            guard echoed.reviewItems.map(\.line.time) == [60, 300] else { throw StillError("Echoed suggestions were not merged.") }
 
             guard TranscriptInsights.matches("When did we ship Friday?", lines: [decision, action]).first?.id == decision.id,
                   !TranscriptInsights.summary([decision, action]).isEmpty,
@@ -447,13 +540,21 @@ final class Library: ObservableObject {
             if let playable = current {
                 play(playable)
                 guard playback == playable.id, !players.isEmpty else { throw StillError("Audio playback did not start.") }
+                seek(playable, to: 5)
+                guard playback == playable.id, abs(position(in: playable) - 5) < 1 else { throw StillError("Seeking during playback failed.") }
+                pause(playable)
+                guard playback == nil, players.isEmpty, abs(position(in: playable) - 5) < 1 else { throw StillError("Pausing lost the position.") }
+                seek(playable, to: 9_999)
+                guard playback == nil, position(in: playable) < playable.duration else { throw StillError("Seeking passed the end.") }
                 stopPlayback()
+                guard position(in: playable) == 0 else { throw StillError("Stopping did not reset the position.") }
             }
 
             let plain = Self.exportText(reviewed)
             let markdown = Self.exportText(reviewed, markdown: true)
             guard plain.contains("Test note"), plain.contains("Sam"), plain.contains("[00:04]"),
                   plain.contains("DECISIONS AND ACTIONS"), !plain.hasPrefix("# "),
+                  plain.contains(draft.actions[0].text), markdown.contains("## Summary"), markdown.contains(draft.summary),
                   markdown.hasPrefix("# "), markdown.contains("## Transcript"), markdown.contains("Test note") else {
                 throw StillError("Copied and exported text lost meeting content or formatting.")
             }
@@ -462,7 +563,8 @@ final class Library: ObservableObject {
             try replaceTranscript(meeting.id, with: regenerated)
             let backups = try FileManager.default.contentsOfDirectory(at: dir.appendingPathComponent("Transcript Backups"), includingPropertiesForKeys: nil)
             let backup = try JSONDecoder().decode(Meeting.self, from: Data(contentsOf: backups[0]))
-            guard backups.count == 1, backup.transcript?.count == 2, current?.transcript?.count == 3,
+            guard backups.count == 1, backup.transcript?.count == 2, backup.briefing?.summary == draft.summary,
+                  current?.transcript?.count == 3, current?.briefing == nil,
                   current?.notes == "Test note", current?.speaker(for: action) == "Sam", current?.review?.first?.due == due else {
                 throw StillError("Regeneration lost the previous transcript, notes, speaker name, or action.")
             }
@@ -596,6 +698,7 @@ final class Library: ObservableObject {
 
     static func exportText(_ meeting: Meeting, markdown: Bool = false) -> String {
         var text = "\(markdown ? "# " : "")\(meeting.title)\n\(meeting.date.formatted(date: .long, time: .shortened))\n"
+        if let briefing = meeting.briefing { text += "\n\(markdown ? "## Summary" : "SUMMARY")\n\(briefing.summary)\n" }
         if !meeting.notes.isEmpty { text += "\n\(markdown ? "## Notes" : "NOTES")\n\(meeting.notes)\n" }
         if !meeting.marks.isEmpty { text += "\n\(markdown ? "## Marks" : "MARKS")\n" + meeting.marks.map(clockText).joined(separator: " · ") + "\n" }
         let kept = (meeting.review ?? []).filter { $0.status == .kept || $0.status == .done }
@@ -603,7 +706,7 @@ final class Library: ObservableObject {
             text += "\n\(markdown ? "## Decisions and actions" : "DECISIONS AND ACTIONS")\n" + kept.map { item in
                 let due = item.due.map { " · Due " + $0.formatted(date: .abbreviated, time: .omitted) } ?? ""
                 let done = item.status == .done ? " · Done" : ""
-                return "\(markdown ? "- " : "")[\(clockText(item.line.time))] \(item.kind.label)\(due)\(done)  \(item.line.text)"
+                return "\(markdown ? "- " : "")[\(clockText(item.line.time))] \(item.kind.label)\(due)\(done)  \(item.text)"
             }.joined(separator: "\n") + "\n"
         }
         if let lines = meeting.transcript, !lines.isEmpty {

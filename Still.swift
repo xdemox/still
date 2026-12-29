@@ -14,7 +14,15 @@ private let paper = adaptive(NSColor(srgbRed: 0.16, green: 0.18, blue: 0.20, alp
 private let muted = adaptive(NSColor(srgbRed: 0.34, green: 0.36, blue: 0.38, alpha: 1), NSColor(srgbRed: 0.71, green: 0.72, blue: 0.74, alpha: 1))
 private let rule = paper.opacity(0.18)
 private let coral = adaptive(NSColor(srgbRed: 0.58, green: 0.27, blue: 0.25, alpha: 1), NSColor(srgbRed: 0.92, green: 0.64, blue: 0.60, alpha: 1))
+private let plum = adaptive(NSColor(srgbRed: 0.50, green: 0.33, blue: 0.47, alpha: 1), NSColor(srgbRed: 0.76, green: 0.60, blue: 0.74, alpha: 1))
 private let buttonText = adaptive(.white, NSColor(srgbRed: 0.10, green: 0.13, blue: 0.16, alpha: 1))
+
+private enum RailLayout {
+    static let buttonHeight: CGFloat = 44
+    static let spacing: CGFloat = 2
+    static let padding: CGFloat = 12
+    static let height = 4 * buttonHeight + 3 * spacing + 2 * padding
+}
 
 private struct StillSwitch: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -37,20 +45,29 @@ private struct StillSwitch: ToggleStyle {
 final class EdgeState: ObservableObject {
     @Published var expanded = false
     @Published var pinned = false
-    var resize: (() -> Void)?
+    var resize: ((_ fillScreen: Bool) -> Void)?
+    var resizeFromCorner: ((NSPoint?) -> Void)?
     @Published var wide = false
 
-    func setWide(_ value: Bool) {
+    func setWide(_ value: Bool, fillScreen: Bool = false) {
         wide = value
         expanded = true
-        resize?()
+        resize?(fillScreen)
     }
 
     func setExpanded(_ value: Bool) {
         expanded = value
         if !value { pinned = false; wide = false }
-        resize?()
+        resize?(false)
     }
+}
+
+// Keeps the reading position when the panel collapses, because SwiftUI then discards the scroll view.
+private final class ReadingSpot {
+    var notesOffset: CGFloat = 0
+    var line: String?
+    var focusPending = false
+    var restored = false
 }
 
 struct StillView: View {
@@ -78,12 +95,18 @@ struct StillView: View {
     @State private var correctedText = ""
     @State private var detailMode = DetailMode.notes
     @State private var focusLine: String?
+    @State private var spot = ReadingSpot()
+    @State private var notesPosition = ScrollPosition()
+    @State private var finding = false
+    @State private var findText = ""
+    @FocusState private var findFocused: Bool
+    @State private var showAllSuggestions = false
     private enum DetailMode: String, CaseIterable { case notes = "Notes", transcript = "Transcript" }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
-            if edge.wide { wideLibrary }
+            if edge.wide { widePanel }
             else if edge.expanded { panel } else { rail }
         }
         .preferredColorScheme(appearance == "day" ? .light : appearance == "night" ? .dark : nil)
@@ -116,13 +139,13 @@ struct StillView: View {
     }
 
     private var rail: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: RailLayout.spacing) {
             railButton("calendar", "Agenda", .agenda)
             railButton(model.state == .recording ? "record.circle.fill" : "mic", "Record", .record)
             railButton("text.alignleft", "Recordings", .library)
             railButton("checkmark.circle", "Follow-ups", .followUps)
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, RailLayout.padding)
         .frame(width: 56)
         .background(ink, in: UnevenRoundedRectangle(topLeadingRadius: 28, bottomLeadingRadius: 28))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
@@ -130,13 +153,13 @@ struct StillView: View {
 
     private func railButton(_ symbol: String, _ label: String, _ page: Library.Page) -> some View {
         Button {
+            if page == .library, model.page == .library, edge.expanded { model.selected = nil }
             model.page = page
-            if page == .library { model.selected = nil }
             edge.setExpanded(true)
         } label: {
             Image(systemName: symbol).font(.system(size: 18, weight: .medium))
                 .foregroundStyle(page == .record ? coral : page == .followUps ? Color.purple.opacity(0.75) : Color(red: 0.55, green: 0.64, blue: 0.76))
-                .frame(width: 48, height: 44)
+                .frame(width: 48, height: RailLayout.buttonHeight)
                 .background(model.page == page && edge.expanded ? paper.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).help(label).accessibilityLabel(label)
@@ -156,19 +179,7 @@ struct StillView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            HStack(spacing: 7) {
-                Image(systemName: "lock.shield")
-                Text("Offline · Stored on this Mac")
-                Spacer()
-                Text("STILL")
-                    .tracking(3)
-                    .foregroundStyle(muted.opacity(0.8))
-            }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(mint.opacity(0.8))
-            .padding(.horizontal, 22)
-            .frame(height: 37)
-            .overlay(alignment: .top) { Divider().overlay(rule) }
+            footer
         }
         .frame(maxWidth: .infinity)
         .background(ink, in: RoundedRectangle(cornerRadius: 28))
@@ -176,6 +187,29 @@ struct StillView: View {
         .overlay { RoundedRectangle(cornerRadius: 28).strokeBorder(rule).allowsHitTesting(false) }
         rail.frame(width: 56)
         }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 7) {
+            if edge.wide {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .rotationEffect(.degrees(90))
+                    .foregroundStyle(muted)
+                    .frame(width: 28, height: 28)
+                    .overlay { ResizeGrip { edge.resizeFromCorner?($0) } }
+            }
+            Image(systemName: "lock.shield")
+            Text("Offline · Stored on this Mac")
+            Spacer()
+            Text("STILL")
+                .tracking(3)
+                .foregroundStyle(muted.opacity(0.8))
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(mint.opacity(0.8))
+        .padding(.leading, edge.wide ? 10 : 22).padding(.trailing, 22)
+        .frame(height: 37)
+        .overlay(alignment: .top) { Divider().overlay(rule) }
     }
 
     private var themeMenu: some View {
@@ -193,9 +227,12 @@ struct StillView: View {
 
     private var header: some View {
         HStack(spacing: 11) {
-            Text(model.page == .record ? "Capture" : model.page == .library ? "Recordings" : model.page == .followUps ? "Follow-ups" : "Agenda")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(muted)
+            if model.page == .library, model.current != nil { backButton }
+            else {
+                Text(model.page == .record ? "Capture" : model.page == .library ? "Recordings" : model.page == .followUps ? "Follow-ups" : "Agenda")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(muted)
+            }
             Spacer()
             if model.state == .recording {
                 Circle().fill(coral).frame(width: 6, height: 6).accessibilityLabel("Recording")
@@ -207,6 +244,11 @@ struct StillView: View {
         }
         .padding(.horizontal, 22)
         .frame(height: 45)
+    }
+
+    private var backButton: some View {
+        Button { model.selected = nil } label: { Label("Recordings", systemImage: "chevron.left").contentShape(Rectangle()) }
+            .buttonStyle(.plain).foregroundStyle(mint).font(.system(size: 11, weight: .medium))
     }
 
     private var tabs: some View {
@@ -489,13 +531,27 @@ struct StillView: View {
         }
     }
 
+    private var widePanel: some View {
+        VStack(spacing: 0) {
+            if let notice = model.notice { banner(notice) }
+            if let meeting = model.current { detail(meeting) }
+            else { wideLibrary }
+            footer
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ink)
+        .clipShape(RoundedRectangle(cornerRadius: 24))
+        .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(rule).allowsHitTesting(false) }
+    }
+
     private var wideLibrary: some View {
         let allLines = model.meetings.flatMap { $0.transcript ?? [] }
         let topics = TranscriptInsights.topics(allLines)
         let speakers = Array(Set(model.meetings.flatMap { meeting in (meeting.transcript ?? []).map { meeting.speaker(for: $0) } })).sorted()
         let results = model.meetings.filter { meeting in
             let textMatch = query.isEmpty || meeting.title.localizedCaseInsensitiveContains(query)
-                || meeting.notes.localizedCaseInsensitiveContains(query) || matchingLine(in: meeting) != nil
+                || meeting.notes.localizedCaseInsensitiveContains(query)
+                || meeting.briefing?.summary.localizedCaseInsensitiveContains(query) == true || matchingLine(in: meeting) != nil
             let dateMatch = !filterDate || Calendar.current.isDate(meeting.date, inSameDayAs: selectedDate)
             let typeMatch = libraryFilter == "All" ||
                 (libraryFilter == "Notes" && !meeting.notes.isEmpty) ||
@@ -505,112 +561,98 @@ struct StillView: View {
             let speakerMatch = speakerFilter == "All speakers" || (meeting.transcript ?? []).contains { meeting.speaker(for: $0) == speakerFilter }
             return (asking || textMatch) && dateMatch && typeMatch && topicMatch && speakerMatch
         }
-        return ZStack {
-            ink.ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Label("Meetings", systemImage: "waveform").font(.system(size: 19, weight: .semibold))
-                    Spacer()
-                    Label("Stored on this Mac", systemImage: "externaldrive").font(.system(size: 11)).foregroundStyle(muted)
-                    themeMenu
-                    iconButton("arrow.down.right.and.arrow.up.left", "Return to compact view", color: mint) { edge.setWide(false) }
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Label("Meetings", systemImage: "waveform").font(.system(size: 19, weight: .semibold))
+                Spacer()
+                themeMenu
+                iconButton("arrow.down.right.and.arrow.up.left", "Return to compact view", color: mint) { edge.setWide(false) }
+            }
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(muted)
+                TextField("Search meetings, notes, and transcripts", text: $query).textFieldStyle(.plain)
+                if !query.isEmpty {
+                    Button("Ask") { asking = true }.buttonStyle(.plain).foregroundStyle(mint)
+                    iconButton("xmark.circle.fill", "Clear search") { query = ""; asking = false }
                 }
-                HStack {
-                    Image(systemName: "magnifyingglass").foregroundStyle(muted)
-                    TextField("Search meetings, notes, and transcripts", text: $query).textFieldStyle(.plain)
-                    if !query.isEmpty {
-                        Button("Ask") { asking = true }.buttonStyle(.plain).foregroundStyle(mint)
-                        iconButton("xmark.circle.fill", "Clear search") { query = ""; asking = false }
+            }
+            .onChange(of: query) { _ in asking = false }
+            .padding(13).background(paper.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+            HStack(spacing: 5) {
+                ForEach(["All", "Notes", "Actions", "Transcript"], id: \.self) { filter in
+                    Button { libraryFilter = filter } label: {
+                        Text(filter).font(.system(size: 12, weight: .medium)).padding(.horizontal, 13).padding(.vertical, 7)
+                            .background(libraryFilter == filter ? paper.opacity(0.17) : .clear, in: Capsule())
+                    }.buttonStyle(.plain)
+                }
+                Menu(topicFilter) {
+                    Button("All topics") { topicFilter = "All topics" }
+                    ForEach(topics, id: \.self) { topic in Button(topic) { topicFilter = topic } }
+                }.menuStyle(.borderlessButton).fixedSize()
+                Menu(speakerFilter) {
+                    Button("All speakers") { speakerFilter = "All speakers" }
+                    ForEach(speakers, id: \.self) { speaker in Button(speaker) { speakerFilter = speaker } }
+                }.menuStyle(.borderlessButton).fixedSize()
+                Spacer()
+                Text("\(results.count) meetings").font(.system(size: 11)).foregroundStyle(muted)
+            }
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    meetingCalendar
+                    Button { filterDate = false } label: {
+                        HStack { Label("All dates", systemImage: "calendar"); Spacer(); if !filterDate { Image(systemName: "checkmark") } }
+                    }.buttonStyle(.plain).foregroundStyle(mint).padding(10)
+                        .background(paper.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                    Spacer(minLength: 0)
+                }.padding(16).frame(width: 245).frame(maxHeight: .infinity)
+                    .background(paper.opacity(0.04), in: RoundedRectangle(cornerRadius: 18))
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack { Text("Timeline").font(.system(size: 14, weight: .semibold)); Spacer(); Text("Newest first").font(.system(size: 11)).foregroundStyle(muted) }
+                    Divider()
+                    if asking {
+                        let passages = results.flatMap { meeting in TranscriptInsights.matches(query, lines: meeting.transcript ?? []).map { (meeting, $0) } }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Related passages").font(.system(size: 13, weight: .semibold))
+                            Text("Local keyword matches. Check the source for context.").font(.system(size: 11)).foregroundStyle(muted)
+                            if passages.isEmpty { Text("No matching passages found.").font(.system(size: 12)).foregroundStyle(muted) }
+                            ForEach(Array(passages.prefix(5).enumerated()), id: \.offset) { _, pair in
+                                Button { openMeeting(pair.0, at: pair.1) } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(pair.1.text).font(.system(size: 12)).lineLimit(3)
+                                        Text("\(pair.0.title) · \(clockText(pair.1.time))").font(.system(size: 10)).foregroundStyle(mint)
+                                    }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                                }.buttonStyle(.plain)
+                            }
+                        }.padding(12).background(paper.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
                     }
-                }
-                .onChange(of: query) { _ in asking = false }
-                .padding(13).background(paper.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
-                HStack(spacing: 5) {
-                    ForEach(["All", "Notes", "Actions", "Transcript"], id: \.self) { filter in
-                        Button { libraryFilter = filter } label: {
-                            Text(filter).font(.system(size: 12, weight: .medium)).padding(.horizontal, 13).padding(.vertical, 7)
-                                .background(libraryFilter == filter ? paper.opacity(0.17) : .clear, in: Capsule())
-                        }.buttonStyle(.plain)
-                    }
-                    Menu(topicFilter) {
-                        Button("All topics") { topicFilter = "All topics" }
-                        ForEach(topics, id: \.self) { topic in Button(topic) { topicFilter = topic } }
-                    }.menuStyle(.borderlessButton).fixedSize()
-                    Menu(speakerFilter) {
-                        Button("All speakers") { speakerFilter = "All speakers" }
-                        ForEach(speakers, id: \.self) { speaker in Button(speaker) { speakerFilter = speaker } }
-                    }.menuStyle(.borderlessButton).fixedSize()
-                    Spacer()
-                    Text("\(results.count) meetings").font(.system(size: 11)).foregroundStyle(muted)
-                }
-                HStack(alignment: .top, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        meetingCalendar
-                        Button { filterDate = false } label: {
-                            HStack { Label("All dates", systemImage: "calendar"); Spacer(); if !filterDate { Image(systemName: "checkmark") } }
-                        }.buttonStyle(.plain).foregroundStyle(mint).padding(10)
-                            .background(paper.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                        Spacer(minLength: 0)
-                    }.padding(16).frame(width: 245).frame(maxHeight: .infinity)
-                        .background(paper.opacity(0.04), in: RoundedRectangle(cornerRadius: 18))
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack { Text("Timeline").font(.system(size: 14, weight: .semibold)); Spacer(); Text("Newest first").font(.system(size: 11)).foregroundStyle(muted) }
-                        Divider()
-                        if asking {
-                            let passages = results.flatMap { meeting in TranscriptInsights.matches(query, lines: meeting.transcript ?? []).map { (meeting, $0) } }
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Related passages").font(.system(size: 13, weight: .semibold))
-                                Text("Local keyword matches. Check the source for context.").font(.system(size: 11)).foregroundStyle(muted)
-                                if passages.isEmpty { Text("No matching passages found.").font(.system(size: 12)).foregroundStyle(muted) }
-                                ForEach(Array(passages.prefix(5).enumerated()), id: \.offset) { _, pair in
-                                    Button { openMeeting(pair.0, at: pair.1) } label: {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(pair.1.text).font(.system(size: 12)).lineLimit(3)
-                                            Text("\(pair.0.title) · \(clockText(pair.1.time))").font(.system(size: 10)).foregroundStyle(mint)
-                                        }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                    if results.isEmpty {
+                        Text("No meetings found").foregroundStyle(muted).padding(.top, 20)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(results) { meeting in
+                                    Button { openMeeting(meeting) } label: {
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 5) {
+                                                Text(meeting.title).font(.system(size: 14, weight: .semibold))
+                                                Text(meeting.date.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 11)).foregroundStyle(muted)
+                                                if let line = matchingLine(in: meeting) { Text(line.text).font(.system(size: 11)).foregroundStyle(muted).lineLimit(2) }
+                                            }
+                                            Spacer()
+                                            Text(clockText(meeting.duration)).font(.system(size: 11)).foregroundStyle(muted)
+                                            Image(systemName: "arrow.up.right").foregroundStyle(muted)
+                                        }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(paper.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
                                     }.buttonStyle(.plain)
-                                }
-                            }.padding(12).background(paper.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-                        }
-                        if results.isEmpty {
-                            Text("No meetings found").foregroundStyle(muted).padding(.top, 20)
-                        } else {
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 8) {
-                                    ForEach(results) { meeting in
-                                        Button { openMeeting(meeting) } label: {
-                                            HStack {
-                                                VStack(alignment: .leading, spacing: 5) {
-                                                    Text(meeting.title).font(.system(size: 14, weight: .semibold))
-                                                    Text(meeting.date.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 11)).foregroundStyle(muted)
-                                                    if let line = matchingLine(in: meeting) { Text(line.text).font(.system(size: 11)).foregroundStyle(muted).lineLimit(2) }
-                                                }
-                                                Spacer()
-                                                Text(clockText(meeting.duration)).font(.system(size: 11)).foregroundStyle(muted)
-                                                Image(systemName: "arrow.up.right").foregroundStyle(muted)
-                                            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                                                .background(paper.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
-                                        }.buttonStyle(.plain)
-                                    }
                                 }
                             }
                         }
-                        Spacer(minLength: 0)
-                    }.padding(18).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .background(paper.opacity(0.04), in: RoundedRectangle(cornerRadius: 18))
-                }
-            }.padding(24)
-            if let meeting = model.current {
-                Color.black.opacity(0.55).ignoresSafeArea().onTapGesture { model.selected = nil }
-                detail(meeting)
-                    .frame(width: 620, height: 540)
-                    .background(surface, in: RoundedRectangle(cornerRadius: 18))
-                    .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(rule))
-                    .shadow(radius: 24)
+                    }
+                    Spacer(minLength: 0)
+                }.padding(18).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(paper.opacity(0.04), in: RoundedRectangle(cornerRadius: 18))
             }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 24))
-        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(rule))
+        }.padding(24)
     }
 
     private var libraryPage: some View {
@@ -628,7 +670,7 @@ struct StillView: View {
                     }
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass").foregroundStyle(muted)
-                        TextField("Search titles, notes, and transcripts", text: $query).textFieldStyle(.plain)
+                        TextField("Search meetings", text: $query).textFieldStyle(.plain)
                         if !query.isEmpty { iconButton("xmark.circle.fill", "Clear search") { query = "" } }
                     }
                     .font(.system(size: 12))
@@ -636,7 +678,7 @@ struct StillView: View {
                     .background(paper.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                     let results = model.meetings.filter { meeting in
                         query.isEmpty || meeting.title.localizedCaseInsensitiveContains(query) || meeting.notes.localizedCaseInsensitiveContains(query)
-                            || (matchingLine(in: meeting) != nil)
+                            || meeting.briefing?.summary.localizedCaseInsensitiveContains(query) == true || matchingLine(in: meeting) != nil
                     }
                     if results.isEmpty {
                         Spacer()
@@ -689,7 +731,14 @@ struct StillView: View {
 
     private func openMeeting(_ meeting: Meeting, at line: Line? = nil) {
         focusLine = line?.id
+        spot.notesOffset = 0
+        spot.line = nil
+        spot.focusPending = line != nil
+        spot.restored = false
         detailMode = line == nil ? .notes : .transcript
+        finding = false
+        findText = ""
+        showAllSuggestions = false
         model.selected = meeting.id
         model.page = .library
     }
@@ -783,10 +832,18 @@ struct StillView: View {
 
     private func detail(_ meeting: Meeting) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Button { model.selected = nil } label: { Label("Recordings", systemImage: "chevron.left") }
-                    .buttonStyle(.plain).foregroundStyle(mint)
-                Spacer()
+            if edge.wide { backButton }
+            HStack(spacing: 4) {
+                TextField("Meeting name", text: Binding(get: { meeting.title }, set: { value in model.edit(meeting.id) { $0.title = value } }))
+                    .font(.system(size: 22, design: .serif)).textFieldStyle(.plain)
+                iconButton("arrow.up.left.and.arrow.down.right", "Fit recording to screen", color: mint) {
+                    edge.setWide(true, fillScreen: true)
+                }
+                if edge.wide {
+                    iconButton("arrow.down.right.and.arrow.up.left", "Return to compact view", color: mint) {
+                        edge.setWide(false)
+                    }
+                }
                 Menu {
                     Button("Copy as text") { model.copy(meeting) }
                     Button("Copy as Markdown") { model.copy(meeting, markdown: true) }
@@ -808,9 +865,7 @@ struct StillView: View {
                     Button("Delete meeting…", role: .destructive) { deleting = meeting }.disabled(model.transcribing.contains(meeting.id))
                 } label: { Image(systemName: "ellipsis.circle").foregroundStyle(muted) }
                 .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Meeting actions")
-            }.font(.system(size: 11))
-            TextField("Meeting name", text: Binding(get: { meeting.title }, set: { value in model.edit(meeting.id) { $0.title = value } }))
-                .font(.system(size: 22, design: .serif)).textFieldStyle(.plain)
+            }
             Text(meeting.date.formatted(date: .abbreviated, time: .shortened))
                 .font(.system(size: 11)).foregroundStyle(muted)
             if model.transcribing.contains(meeting.id) {
@@ -822,46 +877,27 @@ struct StillView: View {
             if meeting.audioRemoved == true {
                 Label("Audio deleted · Notes and transcript kept", systemImage: "doc.text")
                     .font(.system(size: 11)).foregroundStyle(muted)
-            } else { TimelineView(.periodic(from: .now, by: model.playback == meeting.id ? 0.2 : 10)) { _ in
-                let playing = model.playback == meeting.id
-                HStack(spacing: 9) {
-                    iconButton(playing ? "stop.fill" : "play.fill", playing ? "Stop playback" : "Play recording", color: mint) {
-                        if playing { model.stopPlayback() } else { model.play(meeting) }
-                    }.disabled(model.state != .idle)
-                    Text(clockText(playing ? min(meeting.duration, model.playbackPosition) : 0)).monospacedDigit()
-                    ProgressView(value: playing ? min(meeting.duration, model.playbackPosition) : 0, total: max(0.01, meeting.duration))
-                        .tint(mint)
-                    Text(clockText(meeting.duration)).monospacedDigit()
-                }
-                .font(.system(size: 11)).foregroundStyle(muted)
-                .padding(.vertical, 4)
-            } }
-            if let lines = meeting.transcript, !lines.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("SPEAKER TIMELINE").font(.system(size: 9, weight: .semibold)).tracking(1.2).foregroundStyle(muted)
-                    HStack(spacing: 2) {
-                        ForEach(Array(lines.prefix(50).enumerated()), id: \.offset) { index, line in
-                            Button { model.play(meeting, from: line.time) } label: {
-                                Rectangle().fill(line.source == "Microphone" ? mint.opacity(0.7) : Color.purple.opacity(0.65))
-                                    .frame(maxWidth: .infinity).frame(height: 8)
-                            }.buttonStyle(.plain).help("\(meeting.speaker(for: line)) · \(clockText(line.time))")
-                        }
+            } else { PlayerBar(model: model, meeting: meeting) }
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    ForEach(DetailMode.allCases, id: \.self) { mode in
+                        Button { detailMode = mode } label: {
+                            Text(mode.rawValue)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(detailMode == mode ? paper : muted)
+                                .padding(.horizontal, 13).padding(.vertical, 7)
+                                .background(detailMode == mode ? paper.opacity(0.12) : .clear, in: Capsule())
+                        }.buttonStyle(.plain)
                     }
-                    Text("Colors show audio sources; named speakers appear on hover.").font(.system(size: 9)).foregroundStyle(muted)
+                }
+                .padding(3).background(paper.opacity(0.045), in: Capsule())
+                if !finding { Spacer() }
+                if finding { findBar(meeting) }
+                else if meeting.transcript?.isEmpty == false {
+                    iconButton("magnifyingglass", "Find in transcript (⌘F)", color: mint) { startFinding() }
+                        .keyboardShortcut("f")
                 }
             }
-            HStack(spacing: 2) {
-                ForEach(DetailMode.allCases, id: \.self) { mode in
-                    Button { detailMode = mode } label: {
-                        Text(mode.rawValue)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(detailMode == mode ? paper : muted)
-                            .padding(.horizontal, 13).padding(.vertical, 7)
-                            .background(detailMode == mode ? paper.opacity(0.12) : .clear, in: Capsule())
-                    }.buttonStyle(.plain)
-                }
-            }
-            .padding(3).background(paper.opacity(0.045), in: Capsule())
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 11) {
@@ -871,106 +907,184 @@ struct StillView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .scrollIndicators(.hidden)
-                .task(id: focusLine) {
-                    if let focusLine, detailMode == .transcript { scroll.scrollTo(focusLine, anchor: .center) }
+                .scrollPosition($notesPosition)
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
+                    if spot.restored, detailMode == .notes { spot.notesOffset = y }
                 }
+                .onScrollTargetVisibilityChange(idType: String.self) { ids in
+                    guard spot.restored, detailMode == .transcript else { return }
+                    let visible = Set(ids)
+                    if let line = meeting.transcript?.first(where: { visible.contains($0.id) }) { spot.line = line.id }
+                }
+                .task {
+                    // Let the panel finish resizing before restoring the position.
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !Task.isCancelled else { return }
+                    if detailMode == .notes { notesPosition.scrollTo(y: spot.notesOffset) }
+                    else if spot.focusPending, let focusLine { scroll.scrollTo(focusLine, anchor: .center) }
+                    else if let line = spot.line { scroll.scrollTo(line, anchor: .top) }
+                    spot.focusPending = false
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if !Task.isCancelled { spot.restored = true }
+                }
+                .onChange(of: focusLine) { _, line in
+                    if let line, detailMode == .transcript { scroll.scrollTo(line, anchor: .center) }
+                }
+                .onDisappear { spot.restored = false }
+                .id(detailMode)
             }
         }.padding(.horizontal, 22).padding(.vertical, 15)
     }
 
-    private func meetingNotes(_ meeting: Meeting) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
-            if !meeting.marks.isEmpty {
-                Text("Marks").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                ScrollView(.horizontal) {
-                    HStack { ForEach(Array(meeting.marks.enumerated()), id: \.offset) { _, mark in
-                        Button(clockText(mark)) { model.play(meeting, from: mark) }.buttonStyle(.bordered).tint(mint)
-                    } }
-                }.scrollIndicators(.hidden)
-            }
-            if let lines = meeting.transcript, !lines.isEmpty {
-                let highlights = TranscriptInsights.summary(lines)
-                if !highlights.isEmpty {
-                    Text("AT A GLANCE").font(.system(size: 9, weight: .semibold)).tracking(1.4).foregroundStyle(muted)
-                    Text("Selected transcript passages").font(.system(size: 10)).foregroundStyle(muted)
-                    ForEach(highlights) { line in
-                        Button { model.play(meeting, from: line.time) } label: {
-                            HStack(alignment: .top) {
-                                Text("•  " + line.text).fixedSize(horizontal: false, vertical: true)
-                                Spacer()
-                                Text(clockText(line.time)).font(.system(size: 10)).foregroundStyle(mint)
-                            }.font(.system(size: 12))
-                        }.buttonStyle(.plain)
-                    }
+    private func startFinding() {
+        detailMode = .transcript
+        finding = true
+        findFocused = true
+    }
+
+    private func findMatches(in meeting: Meeting) -> [String] {
+        guard finding, !findText.isEmpty else { return [] }
+        return (meeting.transcript ?? []).filter { $0.text.range(of: findText, options: Self.findOptions) != nil }.map(\.id)
+    }
+
+    private static let findOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+
+    private func findBar(_ meeting: Meeting) -> some View {
+        let matches = findMatches(in: meeting)
+        let index = focusLine.flatMap { matches.firstIndex(of: $0) }
+        func move(_ step: Int) {
+            guard !matches.isEmpty else { return }
+            detailMode = .transcript
+            focusLine = matches[((index ?? (step > 0 ? -1 : 0)) + step + matches.count) % matches.count]
+        }
+        return HStack(spacing: 2) {
+            TextField("Find in transcript", text: $findText).textFieldStyle(.plain).font(.system(size: 12))
+                .focused($findFocused)
+                .onSubmit { move(1); findFocused = true }
+                .onAppear { findFocused = true }
+                .onChange(of: findText) {
+                    detailMode = .transcript
+                    focusLine = findMatches(in: meeting).first
                 }
+            if !findText.isEmpty {
+                Text(matches.isEmpty ? "None" : "\((index ?? 0) + 1)/\(matches.count)")
+                    .font(.system(size: 10)).monospacedDigit().foregroundStyle(muted).fixedSize()
+                    .accessibilityLabel(matches.isEmpty ? "No matches" : "Match \((index ?? 0) + 1) of \(matches.count)")
+                iconButton("chevron.up", "Previous match") { move(-1) }.disabled(matches.isEmpty)
+                iconButton("chevron.down", "Next match") { move(1) }.disabled(matches.isEmpty)
             }
-            Text("YOUR NOTES").font(.system(size: 9, weight: .semibold)).tracking(1.4)
-                .foregroundStyle(muted).accessibilityAddTraits(.isHeader)
+            iconButton("xmark", "Close search") { finding = false; findText = ""; focusLine = nil }
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(.leading, 10).padding(.trailing, 2).frame(height: 32)
+        .background(paper.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func highlighted(_ text: String) -> AttributedString {
+        var result = AttributedString()
+        var rest = text[...]
+        while finding, !findText.isEmpty, let range = rest.range(of: findText, options: Self.findOptions), !range.isEmpty {
+            result += AttributedString(rest[..<range.lowerBound])
+            var match = AttributedString(rest[range])
+            match.backgroundColor = Color.yellow.opacity(0.4)
+            result += match
+            rest = rest[range.upperBound...]
+        }
+        return result + AttributedString(rest)
+    }
+
+    private func meetingNotes(_ meeting: Meeting) -> some View {
+        let items = meeting.reviewItems.filter { $0.status != .dismissed }
+        let kept = items.filter { $0.status != .suggested }
+        let suggested = items.filter { $0.status == .suggested }
+        let suggestedActions = suggested.filter { $0.kind == .action }
+        let suggestedDecisions = suggested.filter { $0.kind == .decision }
+        let limit = showAllSuggestions ? Int.max : 3
+        let hidden = max(0, suggestedActions.count - limit) + max(0, suggestedDecisions.count - limit)
+        return VStack(alignment: .leading, spacing: 11) {
+            if let lines = meeting.transcript, !lines.isEmpty {
+                if let briefing = meeting.briefing {
+                    sectionTitle("SUMMARY")
+                    Text(briefing.summary).font(.system(size: 13)).lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                HStack {
+                    if model.briefingMeeting == meeting.id {
+                        ProgressView().controlSize(.small)
+                        Text("Generating on this Mac…").foregroundStyle(muted)
+                        Spacer()
+                        Button("Cancel") { model.cancelBriefing() }.buttonStyle(.plain).foregroundStyle(mint)
+                    } else {
+                        Button { model.generateBriefing(meeting) } label: {
+                            Label(meeting.briefing == nil ? "Generate summary and actions" : "Regenerate summary and actions", systemImage: "sparkles")
+                        }.buttonStyle(.plain).foregroundStyle(mint)
+                            .disabled(model.briefingMeeting != nil || model.transcribing.contains(meeting.id))
+                    }
+                }.font(.system(size: 11, weight: .medium))
+            }
+            if model.transcribing.contains(meeting.id) {
+                Text("Suggestions appear after transcription.").font(.system(size: 11)).foregroundStyle(muted)
+            } else if items.isEmpty {
+                Text("Use a passage’s menu in Transcript to add a decision or action.")
+                    .font(.system(size: 11)).foregroundStyle(muted)
+            }
+            reviewSection("ACTION ITEMS", kept.filter { $0.kind == .action }, meeting: meeting)
+            reviewSection("DECISIONS", kept.filter { $0.kind == .decision }, meeting: meeting)
+            reviewSection("SUGGESTED ACTIONS", Array(suggestedActions.prefix(limit)), meeting: meeting)
+            reviewSection("SUGGESTED DECISIONS", Array(suggestedDecisions.prefix(limit)), meeting: meeting)
+            if hidden > 0 {
+                Button("Show \(hidden) more suggestion\(hidden == 1 ? "" : "s")") { showAllSuggestions = true }
+                    .buttonStyle(.plain).foregroundStyle(mint).font(.system(size: 11, weight: .medium))
+            }
+            sectionTitle("YOUR NOTES")
             TextEditor(text: Binding(get: { meeting.notes }, set: { value in model.edit(meeting.id) { $0.notes = value } }))
-                .font(.system(size: 12)).scrollContentBackground(.hidden)
+                .font(.system(size: 13)).scrollContentBackground(.hidden)
                 .frame(minHeight: 73)
                 .padding(8)
                 .background(paper.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
                 .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(muted.opacity(0.45)).allowsHitTesting(false) }
                 .accessibilityLabel("Meeting notes")
-            let decisions = meeting.reviewItems.filter { $0.status != .dismissed && $0.kind == .decision }
-            let actions = meeting.reviewItems.filter { $0.status != .dismissed && $0.kind == .action }
-            if model.transcribing.contains(meeting.id) {
-                Text("Suggestions appear after transcription.").font(.system(size: 11)).foregroundStyle(muted)
-            } else if decisions.isEmpty && actions.isEmpty {
-                Text("Use a passage’s menu in Transcript to add a decision or action.")
-                    .font(.system(size: 11)).foregroundStyle(muted)
+            let highlights = meeting.briefing == nil ? TranscriptInsights.summary(meeting.transcript ?? []) : []
+            if !highlights.isEmpty {
+                sectionTitle("SELECTED PASSAGES")
+                ForEach(highlights) { line in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(line.text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        Spacer()
+                        Button { model.play(meeting, from: line.time) } label: {
+                            Text(clockText(line.time)).font(.system(size: 11)).monospacedDigit().foregroundStyle(mint)
+                        }.buttonStyle(.plain).help("Play from \(clockText(line.time))").disabled(meeting.audioRemoved == true)
+                    }.font(.system(size: 13))
+                }
             }
-            if !decisions.isEmpty {
-                Text("DECISIONS").font(.system(size: 9, weight: .semibold)).tracking(1.4)
-                    .foregroundStyle(muted).padding(.top, 8).accessibilityAddTraits(.isHeader)
-                ForEach(decisions) { item in reviewRow(item, meeting: meeting) }
+            if !meeting.marks.isEmpty {
+                sectionTitle("MARKS")
+                ScrollView(.horizontal) {
+                    HStack(spacing: 14) { ForEach(Array(meeting.marks.enumerated()), id: \.offset) { _, mark in
+                        Button { model.play(meeting, from: mark) } label: { Label(clockText(mark), systemImage: "bookmark").monospacedDigit() }
+                            .buttonStyle(.plain).foregroundStyle(mint).disabled(meeting.audioRemoved == true)
+                    } }.font(.system(size: 11, weight: .medium))
+                }.scrollIndicators(.hidden)
             }
-            if !actions.isEmpty {
-                Text("ACTION ITEMS").font(.system(size: 9, weight: .semibold)).tracking(1.4)
-                    .foregroundStyle(muted).padding(.top, 8).accessibilityAddTraits(.isHeader)
-                ForEach(actions) { item in reviewRow(item, meeting: meeting) }
-            }
+        }.padding(.bottom, 12)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 9, weight: .semibold)).tracking(1.4)
+            .foregroundStyle(muted).padding(.top, 8).accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder
+    private func reviewSection(_ title: String, _ items: [ReviewItem], meeting: Meeting) -> some View {
+        if !items.isEmpty {
+            sectionTitle(title)
+            ForEach(items) { item in reviewRow(item, meeting: meeting) }
         }
     }
 
     private func reviewRow(_ item: ReviewItem, meeting: Meeting) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: item.kind == .action ? "checkmark.circle" : "checkmark.seal")
-                Text(item.status == .suggested ? "Suggested \(item.kind.label.lowercased())" : item.kind.label)
-                if item.status == .done { Text("· Done") }
-                if let due = item.due { Text("· Due \(due.formatted(.dateTime.month(.abbreviated).day()))") }
-                Spacer()
-            }.font(.system(size: 10, weight: .semibold)).foregroundStyle(muted)
-            Text(item.line.text).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 11) {
-                Button { model.play(meeting, from: item.line.time) } label: {
-                    Label(clockText(item.line.time), systemImage: "play.circle")
-                }.buttonStyle(.plain).foregroundStyle(mint)
-                Spacer()
-                if item.status == .suggested {
-                    Button("Dismiss") { model.review(item, in: meeting, status: .dismissed) }.buttonStyle(.plain).foregroundStyle(muted)
-                    Button("Keep") { model.review(item, in: meeting, status: .kept) }.buttonStyle(.plain).foregroundStyle(mint)
-                } else if item.kind == .action {
-                    Menu {
-                        Button(item.status == .done ? "Reopen" : "Mark done") {
-                            model.review(item, in: meeting, status: item.status == .done ? .kept : .done)
-                        }
-                        Button("Due today") { setDue(0, item: item, meeting: meeting) }
-                        Button("Due tomorrow") { setDue(1, item: item, meeting: meeting) }
-                        Button("Due in one week") { setDue(7, item: item, meeting: meeting) }
-                        if item.due != nil { Button("Clear due date") { setDue(nil, item: item, meeting: meeting) } }
-                        Divider()
-                        Button("Remove action") { model.review(item, in: meeting, status: .dismissed) }
-                    } label: { Image(systemName: "ellipsis.circle").foregroundStyle(muted) }
-                    .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Action options")
-                } else {
-                    Button("Remove") { model.review(item, in: meeting, status: .dismissed) }
-                        .buttonStyle(.plain).foregroundStyle(muted)
-                }
-            }.font(.system(size: 11, weight: .medium))
-        }.padding(.vertical, 4)
+        ReviewRow(model: model, item: item, meeting: meeting,
+                  openPassage: { openMeeting(meeting, at: item.line) }, setDue: { setDue($0, item: item, meeting: meeting) })
     }
 
     private func setDue(_ days: Int?, item: ReviewItem, meeting: Meeting) {
@@ -995,7 +1109,7 @@ struct StillView: View {
                             }.buttonStyle(.plain).help("Play from \(clockText(line.time))")
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(meeting.speaker(for: line)).font(.system(size: 10, weight: .semibold)).foregroundStyle(muted)
-                                Text(line.text).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                Text(highlighted(line.text)).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                             }
                             Spacer(minLength: 0)
                             Menu {
@@ -1013,7 +1127,7 @@ struct StillView: View {
                         .background(line.id == focusLine ? mint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
                         .id(line.id)
                     }
-                }
+                }.scrollTargetLayout()
             } else {
                 Text(meeting.transcript == nil ? "Choose Transcribe audio in the meeting menu." : "Still found no speech.")
                     .font(.system(size: 11)).foregroundStyle(muted)
@@ -1023,7 +1137,7 @@ struct StillView: View {
 
     private func keep(_ kind: ReviewItem.Kind, line: Line, meeting: Meeting) {
         let new = ReviewItem(kind: kind, line: line)
-        let item = meeting.review?.first { $0.id == new.id } ?? new
+        let item = meeting.reviewItems.first { $0.id == new.id } ?? new
         model.review(item, in: meeting, status: item.status == .done ? .done : .kept)
     }
 
@@ -1048,9 +1162,197 @@ struct StillView: View {
     }
 }
 
+private struct ReviewRow: View {
+    @ObservedObject var model: Library
+    let item: ReviewItem
+    let meeting: Meeting
+    let openPassage: () -> Void
+    let setDue: (Int?) -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            if item.kind == .action, item.status != .suggested {
+                Button { model.review(item, in: meeting, status: item.status == .done ? .kept : .done) } label: {
+                    Image(systemName: item.status == .done ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 15)).foregroundStyle(mint).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .help(item.status == .done ? "Reopen" : "Mark done")
+                    .accessibilityLabel(item.status == .done ? "Reopen action" : "Mark action done")
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.text).font(.system(size: 13)).lineSpacing(2)
+                    .strikethrough(item.status == .done).foregroundStyle(item.status == .done ? muted : paper)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                HStack(spacing: 11) {
+                    Button { model.play(meeting, from: item.line.time) } label: { Text(clockText(item.line.time)).monospacedDigit() }
+                        .buttonStyle(.plain).foregroundStyle(mint).disabled(meeting.audioRemoved == true)
+                        .help("Play from \(clockText(item.line.time))")
+                    if let due = item.due { Text("Due \(due.formatted(.dateTime.month(.abbreviated).day()))").foregroundStyle(muted) }
+                    if item.text != item.line.text, meeting.transcript?.contains(item.line) == true {
+                        Button("View passage", action: openPassage).buttonStyle(.plain).foregroundStyle(mint)
+                            .opacity(hovering ? 1 : 0.55)
+                    }
+                    Spacer(minLength: 0)
+                    if item.status == .suggested {
+                        Button("Dismiss") { model.review(item, in: meeting, status: .dismissed) }.buttonStyle(.plain).foregroundStyle(muted)
+                        Button("Keep") { model.review(item, in: meeting, status: .kept) }.buttonStyle(.plain).foregroundStyle(mint)
+                    }
+                }.font(.system(size: 11, weight: .medium))
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if item.status != .suggested {
+                Menu {
+                    if item.kind == .action {
+                        Button("Due today") { setDue(0) }
+                        Button("Due tomorrow") { setDue(1) }
+                        Button("Due in one week") { setDue(7) }
+                        if item.due != nil { Button("Clear due date") { setDue(nil) } }
+                        Divider()
+                    }
+                    Button("Remove \(item.kind.label.lowercased())") { model.review(item, in: meeting, status: .dismissed) }
+                } label: { Image(systemName: "ellipsis").foregroundStyle(muted) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .opacity(hovering ? 1 : 0.4).accessibilityLabel("\(item.kind.label) options")
+            }
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct PlayerBar: View {
+    @ObservedObject var model: Library
+    let meeting: Meeting
+    @State private var scrub: Double?
+    @State private var hover: Double?
+
+    private struct Segment { let start: Double, end: Double, microphone: Bool }
+
+    // Transcript lines have no end time, so estimate one from the word count.
+    private var segments: [Segment] {
+        var next: [String: Double] = [:]
+        return (meeting.transcript ?? []).reversed().map { line in
+            let spoken = max(2, Double(line.text.split(separator: " ").count) * 0.4)
+            let end = min(line.time + spoken, next[line.source] ?? meeting.duration)
+            next[line.source] = line.time
+            return Segment(start: line.time, end: end, microphone: line.source == "Microphone")
+        }
+    }
+
+    var body: some View {
+        let segments = segments
+        let playing = model.playback == meeting.id
+        TimelineView(.periodic(from: .now, by: playing ? 0.2 : 60)) { _ in
+            let position = scrub ?? model.position(in: meeting)
+            VStack(spacing: 5) {
+                track(segments, position: position)
+                HStack(spacing: 4) {
+                    Text("\(clockText(position)) / \(clockText(meeting.duration))").monospacedDigit()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    button("gobackward.15", "Back 15 seconds") { model.seek(meeting, to: position - 15) }
+                    button(playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play", size: 17) {
+                        if playing { model.pause(meeting) } else { model.play(meeting, from: position) }
+                    }
+                    button("goforward.15", "Forward 15 seconds") { model.seek(meeting, to: position + 15) }
+                    caption.frame(maxWidth: .infinity, alignment: .trailing)
+                }.font(.system(size: 11)).foregroundStyle(muted)
+            }
+        }
+        .disabled(model.state != .idle)
+    }
+
+    @ViewBuilder private var caption: some View {
+        if let hover {
+            let line = meeting.transcript?.last { $0.time <= hover }
+            Text([clockText(hover), line.map(meeting.speaker)].compactMap { $0 }.joined(separator: " · ")).monospacedDigit().lineLimit(1)
+        } else {
+            HStack(spacing: 5) {
+                Circle().fill(mint).frame(width: 6, height: 6); Text("Mic")
+                Circle().fill(plum).frame(width: 6, height: 6).padding(.leading, 4); Text("Mac")
+            }.accessibilityHidden(true)
+        }
+    }
+
+    private func track(_ segments: [Segment], position: Double) -> some View {
+        let duration = max(0.01, meeting.duration)
+        return GeometryReader { area in
+            let width = area.size.width
+            let time = { (x: CGFloat) -> Double in min(max(0, x / max(1, width)), 1) * duration }
+            Canvas { context, size in
+                func x(_ time: Double) -> CGFloat { min(max(0, time / duration), 1) * size.width }
+                func draw(_ context: GraphicsContext) {
+                    for lane in [4.0, 14.0] {
+                        context.fill(Path(roundedRect: CGRect(x: 0, y: lane + 3, width: size.width, height: 2), cornerRadius: 1), with: .color(paper.opacity(0.14)))
+                    }
+                    for segment in segments {
+                        let rect = CGRect(x: x(segment.start), y: segment.microphone ? 4 : 14, width: max(1.5, x(segment.end) - x(segment.start)), height: 8)
+                        context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(segment.microphone ? mint : plum))
+                    }
+                }
+                var rest = context
+                rest.opacity = position > 0 ? 0.45 : 0.8
+                draw(rest)
+                var played = context
+                played.clip(to: Path(CGRect(x: 0, y: 0, width: x(position), height: size.height)))
+                draw(played)
+                for mark in meeting.marks {
+                    context.fill(Path(ellipseIn: CGRect(x: x(mark) - 2, y: 24, width: 4, height: 4)), with: .color(coral))
+                }
+                context.fill(Path(roundedRect: CGRect(x: min(max(0, x(position) - 1), size.width - 2), y: 0, width: 2, height: 26), cornerRadius: 1), with: .color(paper))
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { scrub = time($0.location.x) }
+                .onEnded { model.seek(meeting, to: time($0.location.x)); scrub = nil })
+            .onContinuousHover { phase in
+                if case let .active(point) = phase { hover = time(point.x) } else { hover = nil }
+            }
+        }
+        .frame(height: 28)
+        .accessibilityElement()
+        .accessibilityLabel("Playback position")
+        .accessibilityValue("\(clockText(position)) of \(clockText(meeting.duration))")
+        .accessibilityAdjustableAction { direction in
+            model.seek(meeting, to: position + (direction == .increment ? 15 : -15))
+        }
+    }
+
+    private func button(_ symbol: String, _ label: String, size: CGFloat = 13, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: size, weight: .medium)).foregroundStyle(mint)
+                .frame(width: 30, height: 28).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(label).accessibilityLabel(label)
+    }
+}
+
 private struct DimWhenDisabled: ViewModifier {
     @Environment(\.isEnabled) var isEnabled
     func body(content: Content) -> some View { content.opacity(isEnabled ? 1 : 0.48) }
+}
+
+private struct ResizeGrip: NSViewRepresentable {
+    let resize: (NSPoint?) -> Void
+
+    func makeNSView(context: Context) -> GripView {
+        let view = GripView()
+        view.toolTip = "Drag to resize"
+        return view
+    }
+
+    func updateNSView(_ view: GripView, context: Context) { view.resize = resize }
+
+    final class GripView: NSView {
+        var resize: ((NSPoint?) -> Void)?
+
+        override func mouseDown(with event: NSEvent) { resizeAtEvent(event) }
+        override func mouseDragged(with event: NSEvent) { resizeAtEvent(event) }
+        override func mouseUp(with event: NSEvent) { resize?(nil) }
+
+        private func resizeAtEvent(_ event: NSEvent) {
+            if let window { resize?(window.convertPoint(toScreen: event.locationInWindow)) }
+        }
+    }
 }
 
 final class EdgePanel: NSPanel {
@@ -1065,6 +1367,11 @@ final class StillDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: EdgePanel!
     private var status: NSStatusItem!
     private var screen: NSScreen?
+    private var wideSize = NSSize(width: 920, height: 650)
+    private var resizeStart: (mouse: NSPoint, frame: NSRect)?
+    private var targetScreen: NSScreen? {
+        screen.flatMap { NSScreen.screens.contains($0) ? $0 : nil } ?? NSScreen.main
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         panel = EdgePanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -1077,8 +1384,11 @@ final class StillDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.isMovable = false
-        panel.contentView = NSHostingView(rootView: StillView(model: model, edge: edge))
-        edge.resize = { [weak self] in self?.layout(animate: true) }
+        let hostingView = NSHostingView(rootView: StillView(model: model, edge: edge))
+        hostingView.sizingOptions = []
+        panel.contentView = hostingView
+        edge.resize = { [weak self] fillScreen in self?.layout(animate: true, fillScreen: fillScreen) }
+        edge.resizeFromCorner = { [weak self] location in self?.resizeFromCorner(to: location) }
         screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Still")
@@ -1105,14 +1415,24 @@ final class StillDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         edge.setExpanded(true)
     }
 
-    private func layout(animate: Bool) {
-        guard let screen = screen.flatMap({ NSScreen.screens.contains($0) ? $0 : nil }) ?? NSScreen.main else { return }
+    private func layout(animate: Bool, fillScreen: Bool = false) {
+        guard let screen = targetScreen else { return }
         let bounds = screen.visibleFrame
+        resizeStart = nil
         // The wide window behaves like a normal app window, so other apps can cover it.
         panel.level = edge.wide ? .normal : .floating
-        let width: CGFloat = edge.wide ? min(920, bounds.width) : edge.expanded ? min(460, bounds.width) : 56
-        let height: CGFloat = edge.wide ? min(650, bounds.height - 24) : edge.expanded ? min(625, bounds.height - 24) : 166
-        let frame = NSRect(x: screen.frame.maxX - width, y: bounds.midY - height / 2, width: width, height: height)
+        let frame: NSRect
+        if edge.wide {
+            panel.styleMask.insert(.resizable)
+            if fillScreen { wideSize = bounds.size }
+            let size = clampedWideSize(wideSize, within: bounds.size)
+            frame = NSRect(x: bounds.maxX - size.width, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
+        } else {
+            panel.styleMask.remove(.resizable)
+            let width: CGFloat = edge.expanded ? min(460, bounds.width) : 56
+            let height = edge.expanded ? min(625, bounds.height - 24) : RailLayout.height
+            frame = NSRect(x: screen.frame.maxX - width, y: bounds.midY - height / 2, width: width, height: height)
+        }
         panel.setFrame(frame, display: true, animate: animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         if edge.expanded {
             NSApp.activate()
@@ -1120,6 +1440,35 @@ final class StillDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             panel.orderFrontRegardless()
         }
+    }
+
+    private func resizeFromCorner(to location: NSPoint?) {
+        guard let location, let bounds = targetScreen?.visibleFrame else {
+            resizeStart = nil
+            return
+        }
+        let start = resizeStart ?? (mouse: location, frame: panel.frame)
+        resizeStart = start
+        let proposed = NSSize(width: start.frame.width + start.mouse.x - location.x,
+                              height: start.frame.height + start.mouse.y - location.y)
+        let limits = NSSize(width: start.frame.maxX - bounds.minX, height: start.frame.maxY - bounds.minY)
+        let size = clampedWideSize(proposed, within: limits)
+        panel.setFrame(NSRect(x: start.frame.maxX - size.width, y: start.frame.maxY - size.height,
+                              width: size.width, height: size.height), display: true)
+        wideSize = panel.frame.size
+    }
+
+    private func clampedWideSize(_ size: NSSize, within limit: NSSize) -> NSSize {
+        NSSize(width: min(max(660, size.width), limit.width), height: min(max(460, size.height), limit.height))
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard edge.wide, let bounds = targetScreen?.visibleFrame else { return frameSize }
+        return clampedWideSize(frameSize, within: bounds.size)
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        if edge.wide { wideSize = panel.frame.size }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -1145,6 +1494,19 @@ struct Still {
         let delegate = StillDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
+
+        let mainMenu = NSMenu()
+        mainMenu.addItem(NSMenuItem())
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+        app.mainMenu = mainMenu
+
         withExtendedLifetime(delegate) { app.run() }
     }
 }

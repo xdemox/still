@@ -6,8 +6,10 @@ A local meeting recorder for Apple silicon Macs running macOS 26 or later.
 
 - Record your microphone, Mac audio, or both. Mute and unmute your microphone during recording while Mac audio continues.
 - Transcribe recordings on your Mac with Parakeet TDT v3.
-- Search meetings and jump to timestamped passages.
+- Search meetings and jump to timestamped passages. Press ⌘F to search inside a transcript.
+- Drag the playback bar, pause, or skip 15 seconds. The bar shows when each audio source has speech.
 - Add notes, review actions, and mark important moments.
+- Draft a meeting summary, decisions, and action items on your Mac with Apple Intelligence. Open a suggested item’s transcript passage before you keep it.
 - Regenerate a transcript from saved audio. Still backs up the previous version and keeps notes and actions.
 - Copy meeting notes and transcripts as text or Markdown, or export them to files.
 - Filter meetings by date, topic, or speaker label.
