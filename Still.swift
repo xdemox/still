@@ -169,7 +169,7 @@ struct StillView: View {
         HStack(spacing: 14) {
         VStack(spacing: 0) {
             header
-            if let notice = model.notice { banner(notice) }
+            banner
             Group {
                 switch model.page {
                 case .record: recordPage
@@ -279,11 +279,20 @@ struct StillView: View {
         .accessibilityAddTraits(model.page == page ? .isSelected : [])
     }
 
-    private func banner(_ notice: String) -> some View {
+    @ViewBuilder private var banner: some View {
+        if model.quitWhenDone {
+            banner("Transcribing… Still will quit when done. Close this message to keep Still open.",
+                   closeLabel: "Keep Still open") { model.quitWhenDone = false }
+        } else if let notice = model.notice {
+            banner(notice, closeLabel: "Dismiss message") { model.notice = nil }
+        }
+    }
+
+    private func banner(_ text: String, closeLabel: String, close: @escaping () -> Void) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "info.circle")
-            Text(notice).frame(maxWidth: .infinity, alignment: .leading)
-            iconButton("xmark", "Dismiss message", color: paper) { model.notice = nil }
+            Text(text).frame(maxWidth: .infinity, alignment: .leading)
+            iconButton("xmark", closeLabel, color: paper, action: close)
         }
         .font(.system(size: 11))
         .foregroundStyle(paper)
@@ -533,7 +542,7 @@ struct StillView: View {
 
     private var widePanel: some View {
         VStack(spacing: 0) {
-            if let notice = model.notice { banner(notice) }
+            banner
             if let meeting = model.current { detail(meeting) }
             else { wideLibrary }
             footer
@@ -1482,7 +1491,8 @@ final class StillDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.flushEdits()
         guard model.busy else { return .terminateNow }
         showPanel()
-        model.notice = "Finish recording and transcription before quitting Still."
+        if model.state == .idle { model.quitWhenDone = true }
+        else { model.notice = "Stop and save the recording before you quit Still." }
         return .terminateCancel
     }
 }

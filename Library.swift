@@ -28,6 +28,8 @@ final class Library: ObservableObject {
     @Published private(set) var meetings: [Meeting] = []
     @Published private(set) var active: Meeting?
     @Published private(set) var transcribing: Set<UUID> = []
+    // Still quits when transcription ends. A failure or a new recording clears this.
+    @Published var quitWhenDone = false
     @Published private(set) var briefingMeeting: UUID?
     private var briefingTask: Task<Void, Never>?
     @Published private(set) var playback: UUID?
@@ -103,6 +105,7 @@ final class Library: ObservableObject {
     func start(title: String) async {
         guard state == .idle, mic || mac else { return }
         state = .starting
+        quitWhenDone = false
         micMuted = false
         notice = nil
         liveLines = []
@@ -189,14 +192,20 @@ final class Library: ObservableObject {
         let dir = folder(meeting.id)
         let spokenLanguage = language
         Task {
-            defer { transcribing.remove(meeting.id) }
+            defer {
+                transcribing.remove(meeting.id)
+                if quitWhenDone, !busy { NSApp.terminate(nil) }
+            }
             do {
                 let lines = try await Task.detached(priority: .utility) {
                     try Transcription.run(meeting: meeting, folder: dir, language: spokenLanguage)
                 }.value
                 try replaceTranscript(meeting.id, with: lines)
                 if meeting.transcript != nil { notice = "Transcript regenerated. The previous version was backed up. Notes and kept actions are unchanged." }
-            } catch { notice = error.localizedDescription }
+            } catch {
+                quitWhenDone = false
+                notice = error.localizedDescription
+            }
         }
     }
 
@@ -592,7 +601,13 @@ final class Library: ObservableObject {
                   !FileManager.default.fileExists(atPath: dir.appendingPathComponent(meeting.tracks[0].file).path) else {
                 throw StillError("Deleting audio did not preserve the meeting or remove the file.")
             }
-            print("PASS: network blocked; transcript regeneration and backup, microphone mute/unmute, Mac audio isolation, import, transcription, preview, review, correction and audio removal verified.")
+            // The audio is gone, so this job fails. Still must stay open to show the message.
+            notice = nil
+            quitWhenDone = true
+            transcribe(withoutAudio)
+            while busy { try await Task.sleep(for: .milliseconds(50)) }
+            guard !quitWhenDone, notice != nil else { throw StillError("A failed transcription did not cancel the pending quit.") }
+            print("PASS: network blocked; transcript regeneration and backup, microphone mute/unmute, Mac audio isolation, import, transcription, preview, review, correction, audio removal and quit after a failed job verified.")
         } catch {
             fputs("FAIL: \(error.localizedDescription)\n", stderr)
             exit(1)
